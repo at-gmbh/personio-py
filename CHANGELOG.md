@@ -4,7 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased](https://github.com/at-gmbh/personio-py/compare/v0.3.0...HEAD)
+## [Unreleased](https://github.com/at-gmbh/personio-py/compare/v0.4.0...HEAD)
+
+## [0.4.0](https://github.com/at-gmbh/personio-py/tree/v0.4.0) - 2026-12-08
+
+* retry requests rejected with HTTP 429 after 1s, 2s and 4s (new client parameters
+  `max_retries` and `retry_backoff`)
+* report error responses without auth token as `PersonioApiError` with the actual status code
+* drop support for Python 3.10 (end-of-life); personio-py now requires Python >= 3.11
 
 ## [0.3.0](https://github.com/at-gmbh/personio-py/tree/v0.3.0) - 2026-10-16
 

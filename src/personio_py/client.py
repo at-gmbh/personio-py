@@ -4,6 +4,7 @@ Implementation of the Personio API functions
 
 import logging
 import os
+import time
 from datetime import datetime
 from typing import Any, TypeVar
 from urllib.parse import urljoin
@@ -32,6 +33,12 @@ class Personio:
            (if not provided, defaults to the ``CLIENT_SECRET`` environment variable)
     :param dynamic_fields: definition of expected dynamic fields.
            List of :py:class:`DynamicMapping` tuples.
+    :param session: a custom ``requests.Session`` to send all requests with (optional)
+    :param max_retries: how often a request is retried when the Personio API rejects it with
+           HTTP 429 (Too Many Requests). Set to 0 to disable retries. Default: 3
+    :param retry_backoff: the delay in seconds before the first retry; it doubles with every
+           further retry (default: 1.0, i.e. wait 1s, 2s, 4s). A ``Retry-After`` header sent
+           by Personio takes precedence (capped at ``RETRY_AFTER_MAX`` seconds).
     """
 
     BASE_URL = "https://api.personio.de/v1/"
@@ -39,6 +46,8 @@ class Personio:
     ATTENDANCE_URL = "company/attendances"
     ABSENCE_URL = "company/time-offs"
     PROJECT_URL = "company/attendances/projects"
+    RETRY_AFTER_MAX = 60.0
+    """upper bound (in seconds) for a delay requested by a ``Retry-After`` response header"""
 
     def __init__(
         self,
@@ -47,6 +56,8 @@ class Personio:
         client_secret: str = None,
         dynamic_fields: list[DynamicMapping] = None,
         session: requests.Session | None = None,
+        max_retries: int = 3,
+        retry_backoff: float = 1.0,
     ):
         self.base_url = base_url or self.BASE_URL
         self.client_id = client_id or os.getenv("CLIENT_ID")
@@ -56,6 +67,8 @@ class Personio:
         self.dynamic_fields = dynamic_fields
         self.search_index = SearchIndex(self)
         self.session = session or requests.Session()
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff
 
     def authenticate(self):
         """
@@ -77,7 +90,7 @@ class Personio:
         url = urljoin(self.base_url, "auth")
         logger.debug(f"authenticating to {url} with client_id {self.client_id}")
         data = {"client_id": self.client_id, "client_secret": self.client_secret}
-        response = self.session.request("POST", url, headers=self.headers, json=data)
+        response = self._send("POST", url, headers=self.headers, json=data)
         if response.ok:
             token = response.json()["data"]["token"]
             self.headers["Authorization"] = f"Bearer {token}"
@@ -122,15 +135,60 @@ class Personio:
             _headers.update(headers)
         # make the request
         url = urljoin(self.base_url, path)
-        response = self.session.request(method, url, headers=_headers, params=params, json=data)
-        # re-new the authorization header
+        response = self._send(method, url, headers=_headers, params=params, json=data)
+        # re-new the authorization header (error responses may not carry a new token;
+        # those are left to the caller, so that the actual HTTP error is not masked)
         authorization = response.headers.get("Authorization")
         if authorization:
             self.headers["Authorization"] = authorization
-        elif auth_rotation:
+        elif auth_rotation and response.ok:
             raise PersonioError("Missing Authorization Header in response")
         # return the response, let the caller handle any issues
         return response
+
+    def _send(self, method: str, url: str, **kwargs) -> Response:
+        """
+        Send an HTTP request with the session of this client and retry it, if the Personio API
+        rejects it with HTTP 429 (Too Many Requests). A rejected request was not processed by
+        Personio, so it is safe to retry any HTTP method.
+
+        Waits ``retry_backoff * 2**n`` seconds before the n-th retry (1s, 2s, 4s by default),
+        unless the response contains a ``Retry-After`` header with a delay in seconds.
+        After ``max_retries`` retries, the last response is returned (status 429).
+
+        :param method: the HTTP request method
+        :param url: the full URL of the request
+        :param kwargs: further arguments for ``requests.Session.request``
+        :return: the HTTP response
+        """
+        retry = 0
+        while True:
+            response = self.session.request(method, url, **kwargs)
+            if response.status_code != 429 or retry >= self.max_retries:
+                return response
+            delay = self._retry_delay(response, retry)
+            retry += 1
+            logger.warning(
+                f"Personio API rate limit hit (HTTP 429) for {method} {url}, "
+                f"retry {retry}/{self.max_retries} in {delay:g}s"
+            )
+            time.sleep(delay)
+
+    def _retry_delay(self, response: Response, retry: int) -> float:
+        """
+        Determine how long to wait before retrying a request that was rejected with HTTP 429.
+
+        :param response: the HTTP 429 response
+        :param retry: the number of retries that were already made for this request
+        :return: the delay in seconds
+        """
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return min(max(float(retry_after), 0.0), self.RETRY_AFTER_MAX)
+            except ValueError:
+                pass  # e.g. an HTTP date instead of seconds: use the exponential backoff
+        return self.retry_backoff * 2**retry
 
     def request_json(
         self,
